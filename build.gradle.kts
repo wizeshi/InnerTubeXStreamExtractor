@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "dev.wizeshi.innertubex"
-version = "1.0.0"
+version = "26.12.1"
 
 repositories {
     mavenCentral()
@@ -19,7 +19,7 @@ repositories {
 }
 
 dependencies {
-    implementation("com.github.MetrolistGroup.innertubex:innertubex:v0.11.2")
+    implementation("com.github.MetrolistGroup.innertubex:innertubex:v0.13.2")
     implementation("io.ktor:ktor-server-core-jvm:3.6.0")
     implementation("io.ktor:ktor-server-cio-jvm:3.6.0")
     implementation("io.ktor:ktor-server-content-negotiation-jvm:3.6.0")

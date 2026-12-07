@@ -102,7 +102,12 @@ data class PlaylistDetails(
 
 @Serializable
 data class AuthSessionRequest(
-    val cookies: Map<String, String>
+    val cookies: Map<String, String> = emptyMap(),
+    val delegatedSessionId: String? = null,
+    val visitorData: String? = null,
+    val dataSyncId: String? = null,
+    val authUser: String = "0",
+    val useLoginForBrowse: Boolean = true
 )
 
 @Serializable
@@ -110,7 +115,9 @@ data class AuthStatusResponse(
     val authenticated: Boolean,
     val userDisplayName: String? = null,
     val userId: String? = null,
-    val email: String? = null
+    val email: String? = null,
+    val delegatedSessionId: String? = null,
+    val hasBrandAccount: Boolean = false
 )
 
 @Serializable
@@ -119,5 +126,12 @@ data class ResolveResponse(
     val url: String,
     val format: String,
     val bitrate: Int,
-    val isSabr: Boolean
+    val isSabr: Boolean,
+    val resolvedVideoId: String? = null,
+    val mimeType: String? = null,
+    val itag: Int? = null,
+    val isProgressive: Boolean = false,
+    val headers: Map<String, String> = emptyMap(),
+    val contentLengthBytes: Long? = null,
+    val expiresAtEpochMs: Long? = null
 )

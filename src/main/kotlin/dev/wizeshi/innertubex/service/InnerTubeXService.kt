@@ -1,6 +1,7 @@
 package dev.wizeshi.innertubex.service
 
 import com.metrolist.innertubex.InnerTube
+import com.metrolist.innertubex.InnerTubeLogger
 import com.metrolist.innertubex.cipher.PlayerConfigRepository
 import com.metrolist.innertubex.cipher.RemotePlayerConfigStore
 import com.metrolist.innertubex.cipher.YouTubeCipherService
@@ -9,7 +10,12 @@ import com.metrolist.innertubex.extraction.ContentHints
 import com.metrolist.innertubex.extraction.InnerTubeExtractor
 import com.metrolist.innertubex.extraction.YtConfigParserImpl
 import com.metrolist.innertubex.models.YouTubeClient
+import com.metrolist.innertubex.models.response.AccountMenuResponse
+import com.metrolist.innertubex.models.response.AccountsListResponse
 import com.metrolist.innertubex.models.response.PlayerResponse
+import com.metrolist.innertubex.sabr.ExperimentalSabrApi
+import com.metrolist.innertubex.sabr.SabrAudioStream
+import com.metrolist.innertubex.sabr.SabrBootstrap
 import dev.wizeshi.innertubex.models.*
 import io.ktor.client.*
 import io.ktor.client.call.*
@@ -22,10 +28,56 @@ import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
+import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
 
+data class ResolveOptions(
+    val quality: AudioQuality = AudioQuality.HIGH,
+    val clientOverrideId: String? = null,
+    val allowProgressive: Boolean = true,
+    val allowSabr: Boolean = true
+)
+
+@OptIn(ExperimentalSabrApi::class)
+data class CachedSabrBootstrap(
+    val requestedVideoId: String,
+    val resolvedVideoId: String,
+    val bootstrap: SabrBootstrap,
+    val mimeType: String?,
+    val contentLengthBytes: Long?,
+    val expiresAtEpochMs: Long,
+    val sessionGeneration: Long,
+    val cachedAtMs: Long = System.currentTimeMillis()
+)
+
+@OptIn(ExperimentalSabrApi::class)
+data class SabrStreamInfo(
+    val videoId: String,
+    val mimeType: String,
+    val contentLengthBytes: Long?,
+    val bootstrap: SabrBootstrap
+)
+
+@OptIn(ExperimentalSabrApi::class)
+data class SabrStreamSession(
+    val info: SabrStreamInfo,
+    val stream: SabrAudioStream
+)
+
 class InnerTubeXService {
+    companion object {
+        private const val MAX_SABR_CACHE_ENTRIES = 20
+        private const val DEFAULT_SABR_TTL_MS = 5 * 60 * 1000L
+        private const val MAX_SABR_TTL_MS = 30 * 60 * 1000L
+    }
+
+    private val slf4jLogger = LoggerFactory.getLogger(InnerTubeXService::class.java)
+    private val innerTubeLogger: InnerTubeLogger = Slf4jInnerTubeLogger()
+
     private val httpClient = HttpClient(CIO) {
+        engine {
+            requestTimeout = 0
+        }
         install(ContentNegotiation) {
             json(Json {
                 ignoreUnknownKeys = true
@@ -34,18 +86,28 @@ class InnerTubeXService {
         }
     }
 
-    private val innerTube = InnerTube(httpClient)
-    private val configStore = RemotePlayerConfigStore(httpClient, PlayerConfigRepository.disabled())
-    private val cipherService = YouTubeCipherService(httpClient, configStore)
+    private val innerTube = InnerTube(httpClient = httpClient, logger = innerTubeLogger)
+    private val configStore = RemotePlayerConfigStore(
+        httpClient = httpClient,
+        repository = PlayerConfigRepository.disabled(),
+        logger = innerTubeLogger
+    )
+    private val cipherService = YouTubeCipherService(
+        httpClient = httpClient,
+        remotePlayerConfigStore = configStore,
+        logger = innerTubeLogger
+    )
     private val extractor = InnerTubeExtractor(
         configParser = YtConfigParserImpl(
             httpClient = httpClient,
             innerTube = innerTube,
             remotePlayerConfigStore = configStore,
+            logger = innerTubeLogger,
             cipherService = cipherService
         ),
         cipherService = cipherService,
         innerTube = innerTube,
+        logger = innerTubeLogger
     )
 
     private val jsonParser = Json {
@@ -54,68 +116,309 @@ class InnerTubeXService {
     }
 
     private val sessionCookies = ConcurrentHashMap<String, String>()
+    private val sabrBootstrapCache = ConcurrentHashMap<String, CachedSabrBootstrap>()
+    @Volatile
     private var authenticatedUser: AuthStatusResponse = AuthStatusResponse(authenticated = false)
 
-    fun updateSessionCookies(cookies: Map<String, String>): AuthStatusResponse {
+    private suspend fun fetchAccountDisplayName(): String? {
+        try {
+            val resp = innerTube.accountMenu(YouTubeClient.WEB_REMIX)
+            val body = resp.body<AccountMenuResponse>()
+            val header = body.actions.firstOrNull()?.openPopupAction?.popup?.multiPageMenuRenderer?.header
+            val info = header?.activeAccountHeaderRenderer?.toAccountInfo()
+            val name = info?.name?.takeIf { it.isNotBlank() } ?: info?.channelHandle?.takeIf { it.isNotBlank() }
+            if (!name.isNullOrBlank()) return name
+        } catch (_: Exception) {}
+
+        try {
+            val listResp = innerTube.accountsList(YouTubeClient.WEB_REMIX)
+            val accounts = listResp.body<AccountsListResponse>().extractAccounts()
+            val sel = accounts.firstOrNull { it.isSelected } ?: accounts.firstOrNull()
+            val name = sel?.name?.takeIf { it.isNotBlank() }
+                ?: sel?.displayName?.takeIf { it.isNotBlank() }
+                ?: sel?.channelHandle?.takeIf { it.isNotBlank() }
+            if (!name.isNullOrBlank()) return name
+        } catch (_: Exception) {}
+
+        return null
+    }
+
+    suspend fun updateSession(request: AuthSessionRequest): AuthStatusResponse = withContext(Dispatchers.IO) {
         sessionCookies.clear()
-        sessionCookies.putAll(cookies)
+        sessionCookies.putAll(request.cookies)
+        sabrBootstrapCache.clear()
 
-        val cookieStr = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
-        innerTube.cookie = cookieStr
+        val cookieStr = request.cookies.entries
+            .joinToString("; ") { "${it.key}=${it.value}" }
+            .ifBlank { null }
 
-        val hasAuthCookies = innerTube.hasSapCookieAuth() || cookies.containsKey("SAPISID") || cookies.containsKey("LOGIN_INFO")
+        innerTube.replaceSession(
+            cookie = cookieStr,
+            visitorData = request.visitorData,
+            dataSyncId = request.dataSyncId,
+            authUser = request.authUser,
+            useLoginForBrowse = request.useLoginForBrowse,
+            delegatedSessionId = request.delegatedSessionId
+        )
+
+        val snapshot = innerTube.sessionSnapshot()
+        val hasAuthCookies = innerTube.hasSapCookieAuth(snapshot) ||
+            request.cookies.containsKey("SAPISID") ||
+            request.cookies.containsKey("LOGIN_INFO")
+
+        val realName = if (hasAuthCookies) fetchAccountDisplayName() else null
         authenticatedUser = if (hasAuthCookies) {
             AuthStatusResponse(
                 authenticated = true,
-                userDisplayName = "YouTube Music User",
-                userId = cookies["SAPISID"]?.hashCode()?.toString()
+                userDisplayName = realName ?: "YouTube Music User",
+                userId = request.cookies["SAPISID"]?.hashCode()?.toString(),
+                delegatedSessionId = snapshot.delegatedSessionId,
+                hasBrandAccount = !snapshot.delegatedSessionId.isNullOrBlank()
             )
         } else {
-            AuthStatusResponse(authenticated = false)
+            AuthStatusResponse(
+                authenticated = false,
+                delegatedSessionId = snapshot.delegatedSessionId,
+                hasBrandAccount = !snapshot.delegatedSessionId.isNullOrBlank()
+            )
         }
-        return authenticatedUser
+        authenticatedUser
     }
+
+    suspend fun updateSessionCookies(cookies: Map<String, String>): AuthStatusResponse =
+        updateSession(AuthSessionRequest(cookies = cookies))
 
     fun getAuthStatus(): AuthStatusResponse = authenticatedUser
 
     fun clearSession(): AuthStatusResponse {
         sessionCookies.clear()
-        innerTube.cookie = null
-        innerTube.visitorData = null
+        sabrBootstrapCache.clear()
+        innerTube.replaceSession(
+            cookie = null,
+            visitorData = null,
+            dataSyncId = null,
+            authUser = "0",
+            useLoginForBrowse = false,
+            delegatedSessionId = null
+        )
         authenticatedUser = AuthStatusResponse(authenticated = false)
         return authenticatedUser
     }
 
-    suspend fun resolveStream(videoId: String, basePort: Int): ResolveResponse? = withContext(Dispatchers.IO) {
+    @OptIn(ExperimentalSabrApi::class)
+    private fun cacheSabrBootstrap(
+        requestedVideoId: String,
+        resolvedVideoId: String,
+        bootstrap: SabrBootstrap,
+        mimeType: String?,
+        contentLengthBytes: Long?,
+        expiresAtEpochMs: Long?
+    ) {
+        val now = System.currentTimeMillis()
+        val ttlExpiry = if (expiresAtEpochMs != null && expiresAtEpochMs > now) {
+            minOf(expiresAtEpochMs, now + MAX_SABR_TTL_MS)
+        } else {
+            now + DEFAULT_SABR_TTL_MS
+        }
+        val entry = CachedSabrBootstrap(
+            requestedVideoId = requestedVideoId,
+            resolvedVideoId = resolvedVideoId,
+            bootstrap = bootstrap,
+            mimeType = mimeType ?: bootstrap.mimeType,
+            contentLengthBytes = contentLengthBytes ?: bootstrap.contentLengthBytes,
+            expiresAtEpochMs = ttlExpiry,
+            sessionGeneration = innerTube.sessionSnapshot().generation,
+            cachedAtMs = now
+        )
+        sabrBootstrapCache[requestedVideoId] = entry
+        if (resolvedVideoId != requestedVideoId) {
+            sabrBootstrapCache[resolvedVideoId] = entry
+        }
+        pruneSabrCache(now)
+    }
+
+    private fun pruneSabrCache(now: Long) {
+        sabrBootstrapCache.entries.removeIf { it.value.expiresAtEpochMs <= now }
+        while (sabrBootstrapCache.size > MAX_SABR_CACHE_ENTRIES) {
+            val oldestKey = sabrBootstrapCache.entries.minByOrNull { it.value.cachedAtMs }?.key ?: break
+            sabrBootstrapCache.remove(oldestKey)
+        }
+    }
+
+    @OptIn(ExperimentalSabrApi::class)
+    suspend fun resolveStream(
+        videoId: String,
+        basePort: Int,
+        options: ResolveOptions = ResolveOptions()
+    ): ResolveResponse? = withContext(Dispatchers.IO) {
         try {
-            val stream = extractor.extract(
-                videoId = videoId,
-                hints = ContentHints(wantVideo = false),
-                audioQuality = AudioQuality.HIGH,
+            val hints = ContentHints(
+                wantVideo = false,
+                playbackClientOverrideId = options.clientOverrideId
+            ).withStreamCapabilities(
+                allowHls = true,
+                allowSabr = options.allowSabr,
+                allowBoundedRange = true,
+                allowProgressive = options.allowProgressive
             )
 
-            if (stream != null && stream.audioUrl.isNotBlank()) {
-                val isOpus = stream.mimeType?.contains("webm") == true || stream.mimeType?.contains("opus") == true
-                val bitrate = (stream.bitrate ?: 160000) / 1000
-                return@withContext ResolveResponse(
-                    videoId = videoId,
-                    url = stream.audioUrl,
-                    format = if (isOpus) "opus" else "m4a",
-                    bitrate = bitrate,
-                    isSabr = stream.sabrBootstrap != null,
+            val stream = extractor.extract(
+                videoId = videoId,
+                hints = hints,
+                audioQuality = options.quality
+            ) ?: return@withContext null
+
+            val bootstrap = stream.sabrBootstrap
+            val isSabr = bootstrap != null
+            if (!isSabr && stream.audioUrl.isBlank()) {
+                return@withContext null
+            }
+
+            val expiresAtEpochMs = stream.expiresAt?.toEpochMilliseconds()
+            if (bootstrap != null) {
+                cacheSabrBootstrap(
+                    requestedVideoId = videoId,
+                    resolvedVideoId = stream.videoId,
+                    bootstrap = bootstrap,
+                    mimeType = stream.mimeType,
+                    contentLengthBytes = stream.contentLengthBytes,
+                    expiresAtEpochMs = expiresAtEpochMs
                 )
             }
+
+            val resolvedUrl = if (isSabr) {
+                "http://127.0.0.1:$basePort/stream/sabr/$videoId"
+            } else {
+                stream.audioUrl
+            }
+
+            val effectiveMimeType = stream.mimeType ?: bootstrap?.mimeType
+            val isProgressive = !isSabr &&
+                (effectiveMimeType?.startsWith("video/", ignoreCase = true) == true || stream.itag == 18)
+            val isOpus = effectiveMimeType?.contains("webm", ignoreCase = true) == true ||
+                effectiveMimeType?.contains("opus", ignoreCase = true) == true
+            val format = when {
+                isOpus -> "opus"
+                isProgressive -> "mp4"
+                else -> "m4a"
+            }
+            val bitrate = (stream.bitrate ?: 160_000) / 1000
+
+            ResolveResponse(
+                videoId = videoId,
+                url = resolvedUrl,
+                format = format,
+                bitrate = bitrate,
+                isSabr = isSabr,
+                resolvedVideoId = stream.videoId.takeIf { it != videoId },
+                mimeType = effectiveMimeType,
+                itag = stream.itag,
+                isProgressive = isProgressive,
+                headers = if (isSabr) emptyMap() else stream.headers,
+                contentLengthBytes = stream.contentLengthBytes ?: bootstrap?.contentLengthBytes,
+                expiresAtEpochMs = expiresAtEpochMs
+            )
         } catch (e: Exception) {
-            System.err.println("InnerTubeExtractor failed for $videoId: ${e.message}")
+            slf4jLogger.warn("InnerTubeExtractor failed for {}: {}", videoId, e.message)
             if (e is com.metrolist.innertubex.extraction.StreamResolveException) {
-                System.err.println("Diagnostics reason: ${e.reason}")
+                slf4jLogger.warn("Diagnostics reason: {}", e.reason)
                 e.diagnostics?.attempts?.forEach { attempt ->
-                    System.err.println("Attempt client: ${attempt.clientName}, profile: ${attempt.profileId}, outcome: ${attempt.outcome}")
+                    slf4jLogger.debug(
+                        "Attempt client={}, profile={}, outcome={}",
+                        attempt.clientName,
+                        attempt.profileId,
+                        attempt.outcome
+                    )
                 }
             }
-            e.printStackTrace()
+            null
         }
-        null
+    }
+
+    @OptIn(ExperimentalSabrApi::class)
+    suspend fun resolveSabrBootstrap(videoId: String): SabrStreamInfo? = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val currentGeneration = innerTube.sessionSnapshot().generation
+        val cached = sabrBootstrapCache[videoId]
+        if (cached != null && cached.expiresAtEpochMs > now && cached.sessionGeneration == currentGeneration) {
+            return@withContext SabrStreamInfo(
+                videoId = cached.resolvedVideoId,
+                mimeType = cached.mimeType ?: "audio/webm",
+                contentLengthBytes = cached.contentLengthBytes,
+                bootstrap = cached.bootstrap
+            )
+        }
+
+        sabrBootstrapCache.remove(videoId)
+
+        try {
+            val hints = ContentHints(
+                wantVideo = false,
+                sabrFirst = true
+            ).withStreamCapabilities(
+                allowHls = true,
+                allowSabr = true,
+                allowBoundedRange = true,
+                allowProgressive = false
+            )
+            val stream = extractor.extract(
+                videoId = videoId,
+                hints = hints,
+                audioQuality = AudioQuality.HIGH
+            ) ?: return@withContext null
+
+            val bootstrap = stream.sabrBootstrap ?: return@withContext null
+            val expiresAtEpochMs = stream.expiresAt?.toEpochMilliseconds()
+            cacheSabrBootstrap(
+                requestedVideoId = videoId,
+                resolvedVideoId = stream.videoId,
+                bootstrap = bootstrap,
+                mimeType = stream.mimeType,
+                contentLengthBytes = stream.contentLengthBytes,
+                expiresAtEpochMs = expiresAtEpochMs
+            )
+
+            SabrStreamInfo(
+                videoId = stream.videoId,
+                mimeType = stream.mimeType ?: bootstrap.mimeType.ifBlank { "audio/webm" },
+                contentLengthBytes = stream.contentLengthBytes ?: bootstrap.contentLengthBytes,
+                bootstrap = bootstrap
+            )
+        } catch (e: Exception) {
+            slf4jLogger.warn("Failed to re-extract SABR bootstrap for {}: {}", videoId, e.message)
+            null
+        }
+    }
+
+    @OptIn(ExperimentalSabrApi::class)
+    suspend fun openSabrStream(
+        videoId: String,
+        tokenSupplier: (suspend (SabrBootstrap) -> ByteArray?)? = null
+    ): SabrStreamSession? {
+        val info = resolveSabrBootstrap(videoId) ?: return null
+        val boundTokenSupplier: (suspend () -> ByteArray?)? = tokenSupplier?.let { supplier ->
+            { supplier(info.bootstrap) }
+        }
+        val sabrStream = SabrAudioStream(
+            httpClient = httpClient,
+            bootstrap = info.bootstrap,
+            logger = innerTubeLogger,
+            tokenSupplier = boundTokenSupplier
+        )
+        return SabrStreamSession(info = info, stream = sabrStream)
+    }
+
+    suspend fun prewarm() = withContext(Dispatchers.IO) {
+        runCatching { extractor.prewarm() }
+            .onFailure { slf4jLogger.warn("InnertubeX prewarm failed: {}", it.message) }
+        Unit
+    }
+
+    suspend fun close() {
+        sabrBootstrapCache.clear()
+        runCatching { cipherService.dispose() }
+        runCatching { innerTube.close() }
+        runCatching { httpClient.close() }
     }
 
     suspend fun getTrackDetails(videoId: String): TrackDetails = withContext(Dispatchers.IO) {
